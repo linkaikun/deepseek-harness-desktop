@@ -1,0 +1,187 @@
+name: Release Offline Bundle (portable)
+
+# 两个免安装离线包的发布编排：Windows 10 x64 便携 zip + 银河麒麟 aarch64 免安装 tar.gz。
+# 两个包都随包 npm / pnpm / dsh 内核与 Electron 运行时，首次启动不联网；模型 API 由包内
+# config/providers.jsonc 配置，启动器预置进 $DSH_HOME/cordis.patch.yml，详见 docs/OFFLINE-BUNDLE.zh.md。
+#
+# 触发：
+#   - 推 tag `offline-v*`：正式路径。产物挂到该 tag 的 Release，默认保持 draft，核对后再发布。
+#   - 手动：试跑路径。发一个 `offline-<ref>-<run>` 预发布，不碰任何已有 Release。
+#
+# 流程：prepare（版本 / dsh 内核 tag / linux-arm64 资产摘要）→ 两个平台并行构建 → finalize
+# （汇总、SHA256SUMS、建 Release 并上传）。dsh 内核 tag 取自 deepseek-harness-pkg 的最新兼容稳定版，
+# 要求六个平台资产齐全且带 digest，否则 prepare 直接失败。
+
+on:
+  push:
+    tags:
+      - offline-v*
+  workflow_dispatch:
+    inputs:
+      dsh_tag:
+        description: deepseek-harness-pkg release tag；留空取最新兼容稳定版
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-offline-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare offline bundle
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      source_ref: ${{ steps.meta.outputs.source_ref }}
+      dsh_tag: ${{ steps.meta.outputs.dsh_tag }}
+      dsh_sha256_linux_arm64: ${{ steps.meta.outputs.dsh_sha256_linux_arm64 }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js and pnpm
+        uses: ./.github/actions/setup-node-pnpm
+
+      # 摘要在普通 runner 上解析后传给容器内的构建：buster 里没有 gh，这样也不必让容器走 REST。
+      - name: Resolve release metadata
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.dsh_tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+          SOURCE_REF: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          dsh_tag="$INPUT_TAG"
+          if [ -z "$dsh_tag" ]; then
+            meta_out="$(mktemp)"
+            GITHUB_OUTPUT="$meta_out" node scripts/bundle-metadata.mjs
+            dsh_tag="$(sed -n 's/^dsh_tag=//p' "$meta_out")"
+            rm -f "$meta_out"
+          fi
+          [ -n "$dsh_tag" ] || { echo "::error::could not resolve a bundled dsh core tag"; exit 1; }
+          dsh_sha256_linux_arm64="$(node scripts/bundle-metadata.mjs --asset-digest --platform linux --arch arm64 --tag "$dsh_tag")"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            release_tag="offline-$(printf '%s' "$REF_NAME" | tr '/ ' '--')-$RUN_NUMBER"
+            prerelease=true
+          else
+            release_tag="$REF_NAME"
+            prerelease=false
+          fi
+          {
+            echo "version=$version"
+            echo "source_ref=$SOURCE_REF"
+            echo "dsh_tag=$dsh_tag"
+            echo "dsh_sha256_linux_arm64=$dsh_sha256_linux_arm64"
+            echo "release_tag=$release_tag"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+          echo "offline bundle $version · core $dsh_tag · release $release_tag (prerelease=$prerelease)"
+
+  build-linux-arm64:
+    name: Build offline bundle (linux-arm64)
+    needs: prepare
+    uses: ./.github/workflows/build-offline-linux-arm64.yml
+    with:
+      source_ref: ${{ needs.prepare.outputs.source_ref }}
+      dsh_tag: ${{ needs.prepare.outputs.dsh_tag }}
+      dsh_sha256: ${{ needs.prepare.outputs.dsh_sha256_linux_arm64 }}
+
+  build-windows:
+    name: Build offline bundle (windows-x64)
+    needs: prepare
+    uses: ./.github/workflows/build-offline-windows-portable.yml
+    with:
+      source_ref: ${{ needs.prepare.outputs.source_ref }}
+      dsh_tag: ${{ needs.prepare.outputs.dsh_tag }}
+
+  finalize:
+    name: Publish offline packages
+    needs: [prepare, build-linux-arm64, build-windows]
+    if: >-
+      always() && needs.prepare.result == 'success' &&
+      needs.build-linux-arm64.result == 'success' &&
+      needs.build-windows.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build outputs
+        uses: actions/download-artifact@v7
+        with:
+          pattern: release-offline-*
+          path: release-assets
+
+      - name: Collect packages and checksums
+        run: |
+          set -euo pipefail
+          mkdir -p upload
+          find release-assets -type f \( -name '*.zip' -o -name '*.tar.gz' \) -exec cp {} upload/ \;
+          [ -n "$(find upload -type f -print -quit)" ] || { echo "::error::No offline packages were produced"; exit 1; }
+          (cd upload && sha256sum * > SHA256SUMS)
+          find upload -type f -print -exec ls -lh {} \; | sort
+
+      - name: Upload assets to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          DSH_TAG: ${{ needs.prepare.outputs.dsh_tag }}
+          SOURCE_REF: ${{ needs.prepare.outputs.source_ref }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## DSH Tauri 离线便携包 v${VERSION}"
+            echo
+            echo "免安装、首次启动不联网。桌面端 v${VERSION}，随包 dsh 内核 \`${DSH_TAG}\`（npm / pnpm / 内核 / Electron 运行时均已内置）。"
+            echo
+            echo "| 产物 | 平台 |"
+            echo "| --- | --- |"
+            echo "| \`DSH-Tauri-Offline_${VERSION}_win10-x64.zip\` | Windows 10+ x64，解压后双击 \`启动.bat\` |"
+            echo "| \`DSH-Tauri-Offline_${VERSION}_linux-aarch64.tar.gz\` | 银河麒麟 V10 aarch64（glibc ≥ 2.28），解压后 \`./start.sh\` |"
+            echo
+            echo "模型 API 在包内 \`config/providers.jsonc\` 配置（地址、密钥、多模型），启动器会预置进 dsh 并支持多模型切换。"
+            echo "部署步骤与常见问题见包内 \`README-离线部署.md\`。"
+            echo
+            echo "校验：\`sha256sum -c SHA256SUMS\`。构建自 \`${SOURCE_REF}\`。"
+          } > notes.md
+          # 手动试跑的 offline-* tag 还不存在：不显式 --target 时 GitHub 会把 tag 建在默认分支上，
+          # 与产物不同源；但 GITHUB_TOKEN 无权让 tag 指向改动了工作流文件的提交时会 404，此时退回并告警。
+          # 推 tag 触发时 tag 已存在，--target 被忽略。
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            if ! gh release create "$RELEASE_TAG" --draft --target "$SOURCE_REF" --title "DSH Tauri Offline $VERSION" --notes-file notes.md; then
+              echo "::warning::cannot pin $RELEASE_TAG to $SOURCE_REF (workflow-file permission); creating it on the default branch instead"
+              gh release create "$RELEASE_TAG" --draft --title "DSH Tauri Offline $VERSION" --notes-file notes.md
+            fi
+          else
+            gh release edit "$RELEASE_TAG" --notes-file notes.md
+          fi
+          mapfile -d '' assets < <(find upload -type f -print0)
+          gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+          # 正式路径保持 draft 供核对；试跑路径直接发成预发布，方便从 Releases 页取包。
+          if [ "$PRERELEASE" = "true" ]; then
+            gh release edit "$RELEASE_TAG" --draft=false --prerelease --latest=false
+          fi
+          {
+            echo "### Offline packages → \`$RELEASE_TAG\`"
+            echo
+            echo "Core: \`${DSH_TAG}\` · $( [ "$PRERELEASE" = "true" ] && echo 'prerelease' || echo 'draft — review, then publish' )"
+            echo
+            for asset in "${assets[@]}"; do
+              echo "- \`$(basename "$asset")\`"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

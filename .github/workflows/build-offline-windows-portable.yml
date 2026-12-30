@@ -1,0 +1,134 @@
+name: Reusable Offline Bundle (windows x64 portable)
+
+# Windows 10 x64 的免安装离线包：随包 npm / pnpm / dsh 内核 + Electron 运行时，解压后双击启动.bat 即用。
+#
+# 与 build-bundle-windows.yml 的差别只在不走 NSIS：`tauri build --no-bundle` 产出主程序后，按
+# tauri.conf.json 的 bundle.resources 映射手工组装扁平布局（Windows 上 Tauri 的 resource_dir
+# 就是主程序所在目录，NSIS 也是把资源全放在 exe 旁边）。为确保映射理解无误，每次都会顺手
+# 构建一个 NSIS 安装器并静默装到临时目录，比对两边的文件清单——布局偏差在这里暴露，而不是
+# 在用户机器上表现为"首次启动去联网下载依赖"。
+#
+# 产物：DSH-Tauri-Offline_<version>_win10-x64.zip（artifact: release-offline-windows-portable）
+
+on:
+  workflow_call:
+    inputs:
+      source_ref:
+        required: true
+        type: string
+      dsh_tag:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 要构建的提交；留空使用当前 ref
+        required: false
+        type: string
+        default: ''
+      dsh_tag:
+        description: deepseek-harness-pkg release tag；留空取最新兼容稳定版
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build offline bundle (windows-x64-portable)
+    runs-on: windows-latest
+    # 离线包要下载 npm/dsh 并压缩数百 MB 资源，远慢于普通构建。
+    timeout-minutes: 180
+    env:
+      # 关闭应用内自更新：升级靠重新下载离线包。
+      DSH_DISTRO_MANAGED: offline-bundle
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_ref != '' && inputs.source_ref || github.sha }}
+          persist-credentials: false
+
+      - name: Setup Node.js and pnpm
+        uses: ./.github/actions/setup-node-pnpm
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          toolchain: 1.98.1
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+          key: release-offline-windows-portable
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Resolve bundled core tag
+        id: meta
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.dsh_tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_TAG" ]; then
+            echo "dsh_tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+          else
+            node scripts/bundle-metadata.mjs
+          fi
+
+      - name: Prepare bundled resources
+        uses: ./.github/actions/prepare-bundle-resources
+        with:
+          platform: windows
+          arch: x64
+          dsh-tag: ${{ steps.meta.outputs.dsh_tag }}
+
+      - name: Build offline application
+        run: pnpm tauri build --no-bundle
+
+      - name: Assemble portable zip
+        shell: pwsh
+        run: |
+          ./scripts/portable/assemble-windows.ps1 `
+            -ReleaseDir apps/desktop/src-tauri/target/release `
+            -SrcTauri apps/desktop/src-tauri `
+            -OutDir dist `
+            -DshTag "${{ steps.meta.outputs.dsh_tag }}" `
+            -SourceRef "${{ inputs.source_ref != '' && inputs.source_ref || github.sha }}"
+
+      - name: Build installer for layout verification
+        shell: pwsh
+        run: |
+          if (Test-Path S:\) { throw "S: is already in use" }
+          subst S: "$env:GITHUB_WORKSPACE"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to map the build workspace" }
+          try {
+            Set-Location S:\apps\desktop
+            # NSIS cannot open long resource paths; pnpm --filter resolves the short drive back to the long path.
+            node ../../node_modules/@tauri-apps/cli/tauri.js bundle --bundles nsis
+            if ($LASTEXITCODE -ne 0) { throw "installer build failed" }
+          } finally {
+            Set-Location "$env:GITHUB_WORKSPACE"
+            subst S: /D
+          }
+
+      - name: Verify portable layout against the installer
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem apps/desktop/src-tauri/target/release/bundle/nsis -Filter *.exe -File | Select-Object -First 1
+          if (-not $installer) { throw "NSIS installer not found" }
+          ./scripts/portable/verify-windows-layout.ps1 -Installer $installer.FullName -Portable dist/stage/DSH-Tauri-Offline
+
+      - name: Upload build outputs
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-offline-windows-portable
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 7

@@ -15,6 +15,13 @@ inputs:
   dsh-tag:
     description: deepseek-harness-pkg release tag bundled as the built-in core
     required: true
+  dsh-sha256:
+    description: >-
+      Pre-resolved SHA-256 of the platform dsh asar asset. Optional: when empty the
+      action resolves the GitHub release digest itself (via `gh`, or REST when `gh`
+      is unavailable such as inside a Debian 10 container).
+    required: false
+    default: ''
   bundle-git:
     description: >-
       Also bundle MinGit. Off by default: starting dsh needs no Git, only
@@ -32,6 +39,7 @@ runs:
         PLATFORM: ${{ inputs.platform }}
         ARCH: ${{ inputs.arch }}
         DSH_TAG: ${{ inputs.dsh-tag }}
+        DSH_SHA256: ${{ inputs.dsh-sha256 }}
         BUNDLE_GIT: ${{ inputs.bundle-git }}
         GH_TOKEN: ${{ github.token }}
       run: |
@@ -130,9 +138,18 @@ runs:
           esac
         done <<< "$assets"
         fetch "$dsh_url" "${workdir}/${dsh_name}"
-        dsh_digest="$(gh api "repos/dsh-tauri/deepseek-harness-pkg/releases/tags/${DSH_TAG}" \
-          --jq ".assets[] | select(.name == \"${dsh_name}\") | .digest" 2>/dev/null \
-          | sed 's/^sha256://' | head -n 1)"
+        # 摘要来源优先级：调用方传入 > gh CLI > REST（没有 gh 的容器，如 Debian 10）。
+        # 三者读的都是 GitHub release 的 asset digest，verify 在拿不到摘要时直接报错。
+        dsh_digest="${DSH_SHA256:-}"
+        if [ -z "$dsh_digest" ]; then
+          if command -v gh >/dev/null 2>&1; then
+            dsh_digest="$(gh api "repos/dsh-tauri/deepseek-harness-pkg/releases/tags/${DSH_TAG}" \
+              --jq ".assets[] | select(.name == \"${dsh_name}\") | .digest" 2>/dev/null \
+              | sed 's/^sha256://' | head -n 1)"
+          else
+            dsh_digest="$(node scripts/bundle-metadata.mjs --asset-digest --platform "$PLATFORM" --arch "$ARCH" --tag "$DSH_TAG")"
+          fi
+        fi
         verify "${workdir}/${dsh_name}" "$dsh_digest" "dsh core ${dsh_name}"
         extract "${workdir}/${dsh_name}" "${workdir}/dsh"
         flatten "${workdir}/dsh"

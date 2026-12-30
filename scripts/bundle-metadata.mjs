@@ -368,6 +368,28 @@ export async function resolveLatestStableDshTag(fetchJson = githubJson) {
   return requireString(release.tag_name, 'release tag_name')
 }
 
+/**
+ * 读取指定 release 里某个平台 asar 资产的 SHA-256（GitHub 的 asset digest）。
+ *
+ * 给没有 `gh` 的构建环境（Debian 10 容器）用：编排工作流在普通 runner 上解析好后通过
+ * `prepare-bundle-resources` 的 `dsh_sha256` 输入传入；容器内也可用 `--asset-digest`
+ * 直接走 REST。
+ */
+export async function resolveAssetDigest({ platform, arch, tag, fetchJson = githubJson }) {
+  if (!['windows', 'macos', 'linux'].includes(platform))
+    throw bundleError(`platform must be windows|macos|linux, got ${JSON.stringify(platform)}`)
+  if (!['x64', 'arm64'].includes(arch))
+    throw bundleError(`arch must be x64|arm64, got ${JSON.stringify(arch)}`)
+  const dshTag = requireString(tag, 'tag')
+  const name = dshAssetName(platform, arch)
+  const release = await fetchJson(`https://api.github.com/repos/${DSH_PKG_REPO}/releases/tags/${encodeURIComponent(dshTag)}`)
+  const asset = Array.isArray(release?.assets) ? release.assets.find(item => item?.name === name) : undefined
+  const digest = asset?.digest
+  if (typeof digest !== 'string' || !/^sha256:[a-f0-9]{64}$/i.test(digest))
+    throw bundleError(`release ${dshTag} of ${DSH_PKG_REPO} has no sha256 digest for ${name}`)
+  return digest.replace(/^sha256:/i, '')
+}
+
 function appendOutputs(outputPath, values) {
   if (!outputPath)
     throw bundleError('GITHUB_OUTPUT is missing')
@@ -378,7 +400,7 @@ function appendOutputs(outputPath, values) {
 }
 
 function parseArgs(argv) {
-  const args = { assets: false, archive: false, manifest: false, platform: '', arch: '', withGit: false }
+  const args = { assets: false, archive: false, manifest: false, digest: false, platform: '', arch: '', tag: '', withGit: false }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
     if (arg === '--assets')
@@ -387,12 +409,16 @@ function parseArgs(argv) {
       args.archive = true
     else if (arg === '--manifest')
       args.manifest = true
+    else if (arg === '--asset-digest')
+      args.digest = true
     else if (arg === '--with-git')
       args.withGit = true
     else if (arg === '--platform')
       args.platform = argv[++i] ?? ''
     else if (arg === '--arch')
       args.arch = argv[++i] ?? ''
+    else if (arg === '--tag')
+      args.tag = argv[++i] ?? ''
     else
       throw bundleError(`unknown argument ${arg}`)
   }
@@ -428,6 +454,14 @@ async function main() {
     requirePlatformArch(args)
     const { file, applied } = applyBundleManifest({ repo, platform: args.platform, withGit: args.withGit })
     process.stdout.write(`${file}\n${applied.map(line => `  ${line}`).join('\n')}\n`)
+    return
+  }
+
+  if (args.digest) {
+    requirePlatformArch(args)
+    const tag = args.tag || process.env.DSH_TAG || ''
+    const digest = await resolveAssetDigest({ platform: args.platform, arch: args.arch, tag })
+    process.stdout.write(`${digest}\n`)
     return
   }
 

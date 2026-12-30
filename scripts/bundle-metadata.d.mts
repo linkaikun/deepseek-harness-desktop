@@ -62,3 +62,10 @@ export function applyBundleManifest(input: {
 export function resolveLatestStableDshTag(
   fetchJson?: (url: string) => Promise<unknown>,
 ): Promise<string>
+
+export function resolveAssetDigest(input: {
+  platform: BundlePlatform
+  arch: BundleArch
+  tag: string
+  fetchJson?: (url: string) => Promise<unknown>
+}): Promise<string>

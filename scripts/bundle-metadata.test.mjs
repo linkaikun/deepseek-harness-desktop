@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
-import { applyBundleManifest, bundleAssets, dshArchiveName, dshAssetName, isSupportedDshVersion, npmAssetName, readBuildConstants, readManifest, resolveLatestStableDshTag, toAssetTable } from './bundle-metadata.mjs'
+import { applyBundleManifest, bundleAssets, dshArchiveName, dshAssetName, isSupportedDshVersion, npmAssetName, readBuildConstants, readManifest, resolveAssetDigest, resolveLatestStableDshTag, toAssetTable } from './bundle-metadata.mjs'
 
 it('loads remote build engine definitions from the repository manifest without building plugins', async () => {
   const { default: configure } = await import('../packages/builtin-plugin-remote/tsdown.config.ts')
@@ -116,6 +116,34 @@ it('rejects versions below the manifest engines.dsh.minimum while keeping promot
 
 it('rejects malformed GitHub release responses', async () => {
   await expect(resolveLatestStableDshTag(async () => ({}))).rejects.toThrow(/not an array/)
+})
+
+it('resolves the platform asar digest from a tagged release without the gh CLI', async () => {
+  const digest = 'b'.repeat(64)
+  await expect(resolveAssetDigest({
+    platform: 'linux',
+    arch: 'arm64',
+    tag: 'dsh-0.4.0-104',
+    fetchJson: async url => {
+      expect(url).toBe('https://api.github.com/repos/dsh-tauri/deepseek-harness-pkg/releases/tags/dsh-0.4.0-104')
+      return release('dsh-0.4.0-104', { assets: [{ name: 'deepseek-harness-pkg-linux-arm64.asar.zip', digest: `sha256:${digest}` }] })
+    },
+  })).resolves.toBe(digest)
+})
+
+it.each([
+  { assets: [] },
+  { assets: [{ name: 'deepseek-harness-pkg-linux.asar.zip', digest: `sha256:${'a'.repeat(64)}` }] },
+  { assets: [{ name: 'deepseek-harness-pkg-linux-arm64.asar.zip', digest: null }] },
+  { assets: [{ name: 'deepseek-harness-pkg-linux-arm64.asar.zip', digest: 'sha256:short' }] },
+  {},
+])('refuses a release whose platform asset has no verified digest: %j', async (response) => {
+  await expect(resolveAssetDigest({
+    platform: 'linux',
+    arch: 'arm64',
+    tag: 'dsh-0.4.0-104',
+    fetchJson: async () => response,
+  })).rejects.toThrow(/has no sha256 digest for deepseek-harness-pkg-linux-arm64\.asar\.zip/)
 })
 
 it.each([

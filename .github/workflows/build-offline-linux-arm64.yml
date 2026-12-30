@@ -1,0 +1,180 @@
+name: Reusable Offline Bundle (linux-arm64 portable, glibc 2.28)
+
+# 银河麒麟 aarch64 的免安装离线包：随包 npm / pnpm / dsh 内核 + Electron 运行时，解压即用。
+#
+# 为什么在 Debian 10 容器里编：麒麟 V10 桌面版 glibc 2.31、高级服务器版 2.28，而常规 Linux 构建
+# 基于 Ubuntu 22.04（glibc 2.35），在麒麟上起不来。buster 的 glibc 2.28 同时覆盖两者，套路沿用
+# build-linux-glibc228.yml（archive.debian.org 源、同步取齐构建子模块、先 Node 再 pnpm）。
+#
+# 为什么是免安装 tar.gz 而不是 deb：deb 把资源装到 root 所有的 /usr/lib/<productName>，
+# 桌面端每次启动都要往随包内核目录写插件入口链接与补丁（见 build-bundle-linux.yml 的已知限制），
+# 非 root 用户会启动失败。免安装包落在用户目录，天然可写。
+#
+# 产物：DSH-Tauri-Offline_<version>_linux-aarch64.tar.gz（artifact: release-offline-linux-arm64）
+
+on:
+  workflow_call:
+    inputs:
+      source_ref:
+        required: true
+        type: string
+      dsh_tag:
+        required: true
+        type: string
+      dsh_sha256:
+        description: linux-arm64 asar 资产的 SHA-256；留空则由 action 在容器内走 REST 解析
+        required: false
+        type: string
+        default: ''
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 要构建的提交；留空使用当前 ref
+        required: false
+        type: string
+        default: ''
+      dsh_tag:
+        description: deepseek-harness-pkg release tag；留空取最新兼容稳定版
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build offline bundle (linux-arm64-portable)
+    # arm64 原生 runner；glibc 基线由容器决定，runner 自身的 glibc 不影响产物。
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: debian:10
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    env:
+      # 与 Copr / glibc228 构建一致：关闭应用内自更新，升级靠重新下载离线包。
+      DSH_DISTRO_MANAGED: offline-bundle
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      # 容器里没有 git/curl，且 Debian 10 的软件源已迁到 archive.debian.org。
+      # 比 glibc228 多装一组 Electron 运行时依赖：组装脚本会用随包 Electron 跑一遍启动器自检。
+      - name: Bootstrap Debian 10 (buster) apt
+        run: |
+          set -euo pipefail
+          cat > /etc/apt/sources.list <<'EOF'
+          deb http://archive.debian.org/debian buster main
+          deb http://archive.debian.org/debian-security buster/updates main
+          EOF
+          cat > /etc/apt/apt.conf.d/99debian10-archive <<'EOF'
+          Acquire::Check-Valid-Until "false";
+          Acquire::ForceIPv4 "true";
+          Acquire::Retries "5";
+          Acquire::http::Timeout "60";
+          EOF
+          apt_ok=0
+          for attempt in 1 2 3; do
+            if apt-get update; then
+              apt_ok=1
+              break
+            fi
+            echo "apt-get update 失败，准备重试 ($attempt/3)..."
+            sleep 10
+          done
+          [ "$apt_ok" = "1" ] || { echo "apt-get update 连续 3 次失败，中止"; exit 1; }
+          apt-get install -y --no-install-recommends \
+            git curl ca-certificates xz-utils unzip file binutils python3 libatomic1 patchelf \
+            build-essential pkg-config \
+            libssl-dev libgtk-3-dev libappindicator3-dev librsvg2-dev \
+            libdbus-1-dev libwayland-dev libxkbcommon-dev libx11-dev libxtst-dev \
+            libnss3 libnspr4 libasound2 libcups2 libdrm2 libxkbcommon0 libxcomposite1 \
+            libxdamage1 libxfixes3 libxrandr2 libgbm1 libxss1 libxshmfence1 \
+            libatk1.0-0 libatk-bridge2.0-0 libpango-1.0-0 libcairo2 libgtk-3-0
+          apt-get clean
+          rm -rf /var/cache/apt/archives/*.deb
+          git config --system --add safe.directory '*'
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_ref != '' && inputs.source_ref || github.sha }}
+          persist-credentials: false
+
+      # pnpm 的 root preinstall 会把子仓库初始化丢到后台，冷启动时可能和 cargo 抢跑；
+      # 构建真正需要的三个子仓库在这里同步取齐。
+      - name: Checkout build submodules
+        run: git submodule update --init crates/electron-rs crates/tauri-runtime-electron crates/tauri-plugin-notifications
+
+      # 官方 Node.js Linux 二进制要求 glibc >= 2.28，Debian 10 正好是 2.28。
+      - name: Bootstrap Node.js for pnpm
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Setup Node.js and pnpm
+        uses: ./.github/actions/setup-node-pnpm
+
+      - name: Install Rust 1.98.1
+        uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          toolchain: 1.98.1
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+          key: release-offline-linux-arm64
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      # 手动触发且未指定 tag 时在这里解析（bundle-metadata 用 fetch 走 REST，容器里不需要 gh）。
+      - name: Resolve bundled core tag
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.dsh_tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_TAG" ]; then
+            echo "dsh_tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
+          else
+            node scripts/bundle-metadata.mjs
+          fi
+
+      - name: Prepare bundled resources
+        uses: ./.github/actions/prepare-bundle-resources
+        with:
+          platform: linux
+          arch: arm64
+          dsh-tag: ${{ steps.meta.outputs.dsh_tag }}
+          dsh-sha256: ${{ inputs.dsh_sha256 }}
+
+      - name: Build offline application
+        run: pnpm tauri build --bundles deb
+
+      - name: Verify GLIBC 2.28 ceiling and ELF dependency closure
+        run: |
+          set -euo pipefail
+          mapfile -d '' debs < <(find apps/desktop/src-tauri/target/release/bundle/deb -maxdepth 1 -type f -name '*.deb' -print0)
+          [ "${#debs[@]}" -eq 1 ] || { echo "::error::expected exactly one built .deb, found ${#debs[@]}"; exit 1; }
+          bash scripts/check-linux-glibc-abi.sh --max 2.28 "${debs[0]}"
+
+      - name: Assemble portable tar.gz
+        run: |
+          set -euo pipefail
+          deb="$(find apps/desktop/src-tauri/target/release/bundle/deb -maxdepth 1 -type f -name '*.deb' | head -n 1)"
+          bash scripts/portable/assemble-linux.sh \
+            --deb "$deb" \
+            --out dist \
+            --dsh-tag "${{ steps.meta.outputs.dsh_tag }}" \
+            --source-ref "${{ inputs.source_ref != '' && inputs.source_ref || github.sha }}"
+
+      - name: Upload build outputs
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-offline-linux-arm64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7

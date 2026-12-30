@@ -1,0 +1,57 @@
+// DSH Tauri 离线便携包 —— 模型提供商配置
+//
+// 启动时 launch.mjs 会把这里的提供商写入 $DSH_HOME/cordis.patch.yml（home patch，对全部档案生效）。
+// dsh 会热加载这份文件：改完本文件后重新启动即可，无需重装。
+// 已配置的提供商会出现在界面顶部的模型选择器里，选中哪个模型，新会话就用哪个——多模型切换就在那里。
+//
+// 字段说明（与 dsh 文档「配置模型 → 由部署方提供的提供商」一致）：
+//   id            Provider ID，小写字母/数字/./-/_，一经使用不可更改（会话与默认值都引用它）
+//   displayName   选择器里显示的名字（可省略）
+//   api           API 协议：openai-completions | openai-responses | anthropic-messages | google-generative-ai
+//   baseURL       网关基础地址，OpenAI 兼容网关通常以 /v1 结尾
+//   apiKey        启动器把它导出成环境变量（默认 DSH_PROVIDER_<ID 大写>_API_KEY），dsh 通过 apiKeyEnv 读取
+//   apiKeyEnv     可选，自定义读取哪个环境变量；留空用默认名
+//   compat        可选，请求形状修正（见下方示例）
+//   models        模型列表，至少一个；每项 id 必填，name / input / reasoningEfforts / compat /
+//                 contextWindow / maxTokens 可选
+{
+  "providers": [
+    {
+      // 示例一：内网自建或一体机的 OpenAI 兼容网关（vLLM / SGLang / Xinference / 各家一体机）
+      "id": "intranet-vllm",
+      "displayName": "内网 vLLM",
+      "api": "openai-completions",
+      "baseURL": "http://10.0.0.5:8000/v1",
+      "apiKey": "sk-replace-with-your-key",
+      // vLLM / SGLang 只认 max_tokens，不认 OpenAI 新版的 max_completion_tokens；
+      // 网关收到任何请求都报 400 时，先加上这一行。
+      "compat": { "maxTokensField": "max_tokens" },
+      "models": [
+        {
+          "id": "deepseek-ai/DeepSeek-R1",
+          "name": "DeepSeek-R1",
+          "input": ["text"]
+        },
+        {
+          "id": "deepseek-ai/DeepSeek-V4",
+          "name": "DeepSeek-V4",
+          // 默认就会思考的模型：不声明 thinkingFormat: deepseek，off 档关不掉 thinking
+          "compat": { "thinkingFormat": "deepseek" },
+          "reasoningEfforts": { "off": "", "high": "high", "max": "max" }
+        }
+      ]
+    },
+    {
+      // 示例二：DeepSeek 官方 API（需要能访问公网；纯内网部署请整段删除）
+      "id": "deepseek-official",
+      "displayName": "DeepSeek 官方",
+      "api": "openai-completions",
+      "baseURL": "https://api.deepseek.com",
+      "apiKey": "sk-replace-with-your-key",
+      "models": [
+        { "id": "deepseek-chat", "name": "DeepSeek-V3 (chat)" },
+        { "id": "deepseek-reasoner", "name": "DeepSeek-R1 (reasoner)" }
+      ]
+    }
+  ]
+}
