@@ -1,4 +1,4 @@
-# 校验免安装布局与 NSIS 安装器实际落盘一致：静默安装到临时目录，比对文件清单。
+﻿# 校验免安装布局与 NSIS 安装器实际落盘一致：静默安装到临时目录，比对文件清单。
 #
 # 便携包的文件是从 target/release + bundle.resources 映射手工组装的；这里用真正的安装器兜底——
 # 任何布局偏差（Tauri 升级后资源位置变了、映射理解错了）都会在这里暴露，而不是在用户机器上
@@ -26,9 +26,19 @@ $process = Start-Process -FilePath $Installer -ArgumentList "/S /NS /D=$target" 
 if ($process.ExitCode -ne 0) { throw "silent install failed with exit code $($process.ExitCode)" }
 
 function Get-RelativeFiles([string] $Root) {
-  Get-ChildItem $Root -Recurse -File -Force |
-    ForEach-Object { $_.FullName.Substring($Root.Length).TrimStart('\').ToLowerInvariant() } |
-    Sort-Object
+  $files = @(Get-ChildItem $Root -Recurse -File -Force |
+    ForEach-Object { $_.FullName.Substring($Root.Length).TrimStart('\').ToLowerInvariant() })
+  # Electron 分发按品牌命名（electron-rs.json 的 binary 字段）：NSIS 安装器原样保留
+  # 品牌名，便携包统一归一成 electron.exe。两边语义相同，比较前按标记归一化。
+  foreach ($markerFile in @(Get-ChildItem (Join-Path $Root 'runtime') -Recurse -Filter 'electron-rs.json' -File -ErrorAction SilentlyContinue)) {
+    $marker = Get-Content $markerFile.FullName -Raw | ConvertFrom-Json
+    if (-not $marker.binary) { continue }
+    $relDir = $markerFile.DirectoryName.Substring($Root.Length).TrimStart('\')
+    $branded = ($relDir + '\' + $marker.binary).ToLowerInvariant()
+    $normalized = ($relDir + '\electron.exe').ToLowerInvariant()
+    $files = @($files | ForEach-Object { if ($_ -eq $branded) { $normalized } else { $_ } })
+  }
+  $files | Sort-Object
 }
 
 $installed = Get-RelativeFiles $target | Where-Object { $_ -notin $installerOnly }

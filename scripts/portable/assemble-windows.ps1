@@ -1,4 +1,4 @@
-# 把 tauri 编译产物按 tauri.conf.json 的 bundle.resources 映射组装为免安装布局，
+﻿# 把 tauri 编译产物按 tauri.conf.json 的 bundle.resources 映射组装为免安装布局，
 # 注入启动器与配置模板，打成 zip。Windows 上 Tauri 的 resource_dir 就是主程序所在目录，
 # 所以 NSIS 安装器把资源全部放在 exe 旁边，这里照搬同一映射即可。
 #
@@ -76,6 +76,29 @@ Copy-Item (Join-Path $repo 'docs\OFFLINE-BUNDLE.zh.md') (Join-Path $stage 'READM
   builtAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 } | ConvertTo-Json | Set-Content (Join-Path $stage 'OFFLINE-BUILD.json') -Encoding utf8
 
+# 3.5 Electron 分发经过 electron-rs 品牌化：electron.exe 已被改名为 <app_name>.exe，
+# 真名记录在分发目录 electron-rs.json 的 binary 字段（应用运行时也按它解析）。
+# 这里把二进制统一归一回 electron.exe 并同步改写标记，让 start.bat 的查找、
+# 启动器路径与应用的 electron_binary() 三方保持一致。
+$runtimeRoot = Join-Path $stage 'runtime'
+if (-not (Test-Path $runtimeRoot -PathType Container)) { throw "runtime directory is missing after resources copy: $runtimeRoot" }
+foreach ($tripleDir in Get-ChildItem $runtimeRoot -Directory) {
+  $markerPath = Join-Path $tripleDir.FullName 'electron-rs.json'
+  if (-not (Test-Path $markerPath -PathType Leaf)) { throw "electron-rs.json marker is missing in $($tripleDir.FullName)" }
+  $marker = Get-Content $markerPath -Raw | ConvertFrom-Json -AsHashtable
+  $binaryRel = $marker['binary']
+  if (-not $binaryRel) { throw "marker has no binary field: $markerPath" }
+  $branded = Join-Path $tripleDir.FullName $binaryRel
+  if (-not (Test-Path $branded -PathType Leaf)) { throw "marker binary is missing: $branded" }
+  $electronPath = Join-Path $tripleDir.FullName 'electron.exe'
+  if ($binaryRel -ne 'electron.exe') {
+    Move-Item -LiteralPath $branded -Destination $electronPath -Force
+    $marker['binary'] = 'electron.exe'
+    $marker | ConvertTo-Json -Depth 10 | Set-Content $markerPath -Encoding utf8
+    Write-Host "electron binary normalized: $($binaryRel) -> electron.exe (in $($tripleDir.Name))"
+  }
+}
+
 # 4. 布局断言：离线包首次启动全靠这些入口就地可用，缺一个就会被当成"依赖缺失"转去联网。
 $res = Join-Path $stage 'resources'
 foreach ($entry in @('manifest.jsonc', 'npm\bin\npm-cli.js', 'pnpm\bin\pnpm.cjs', 'dsh\core.asar')) {
@@ -84,8 +107,15 @@ foreach ($entry in @('manifest.jsonc', 'npm\bin\npm-cli.js', 'pnpm\bin\pnpm.cjs'
 if (-not (Select-String -Path (Join-Path $res 'manifest.jsonc') -Pattern '"managedRoot":\s*"\$Resources/' -Quiet)) {
   throw 'manifest.jsonc was not rewritten to $Resources/...'
 }
-$electron = Get-ChildItem (Join-Path $stage 'runtime') -Recurse -Depth 1 -File -Filter 'electron.exe'
-if (@($electron).Count -ne 1) { throw "expected exactly one runtime\<triple>\electron.exe, found $(@($electron).Count)" }
+$electron = Get-ChildItem $runtimeRoot -Recurse -Depth 1 -File -Filter 'electron.exe'
+if (@($electron).Count -ne 1) {
+  Write-Host '--- runtime tree (diagnostics) ---'
+  Get-ChildItem $runtimeRoot | ForEach-Object {
+    Write-Host "  $($_.Name)/"
+    if ($_.PSIsContainer) { Get-ChildItem $_.FullName | Select-Object -First 15 | ForEach-Object { Write-Host "    $($_.Name)" } }
+  }
+  throw "expected exactly one runtime\<triple>\electron.exe, found $(@($electron).Count)"
+}
 Write-Host "electron runtime: $($electron[0].FullName.Substring($stage.Length + 1))"
 
 # 5. 自检：用随包 Electron（Node 模式）跑一遍启动器，再用 start.bat 本身走一遍 dry-run（验证 .bat 的目录探测）。

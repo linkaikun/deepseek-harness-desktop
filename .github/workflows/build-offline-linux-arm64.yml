@@ -154,17 +154,34 @@ jobs:
       - name: Build offline application
         run: pnpm tauri build --bundles deb
 
-      - name: Verify GLIBC 2.28 ceiling and ELF dependency closure
+      - name: Rewrite deb dependencies for the old-glibc host
         run: |
           set -euo pipefail
           mapfile -d '' debs < <(find apps/desktop/src-tauri/target/release/bundle/deb -maxdepth 1 -type f -name '*.deb' -print0)
           [ "${#debs[@]}" -eq 1 ] || { echo "::error::expected exactly one built .deb, found ${#debs[@]}"; exit 1; }
+          mkdir -p compat
+          name="$(basename "${debs[0]}" .deb)"
+          # 与 build-linux-glibc228.yml 同款：壳的 NEEDED 里有 libssl.so.1.1 /
+          # libcrypto.so.1.1（Debian 10 的 OpenSSL 1.1），默认 Depends 不含它们；
+          # webkit 依赖被 Tauri CLI 无条件追加，而 buster 源里只有 4.0，剔除。
+          bash scripts/linux-compat-deb.sh \
+            --input "${debs[0]}" \
+            --output "compat/${name}.deb" \
+            --drop-depends libwebkit2gtk-4.1-0 \
+            --add-depends-if-needed libssl.so.1.1=libssl1.1 \
+            --add-depends-if-needed libcrypto.so.1.1=libcrypto.so.1.1
+
+      - name: Verify GLIBC 2.28 ceiling and ELF dependency closure
+        run: |
+          set -euo pipefail
+          mapfile -d '' debs < <(find compat -maxdepth 1 -type f -name '*.deb' -print0)
+          [ "${#debs[@]}" -eq 1 ] || { echo "::error::expected exactly one rewritten .deb, found ${#debs[@]}"; exit 1; }
           bash scripts/check-linux-glibc-abi.sh --max 2.28 "${debs[0]}"
 
       - name: Assemble portable tar.gz
         run: |
           set -euo pipefail
-          deb="$(find apps/desktop/src-tauri/target/release/bundle/deb -maxdepth 1 -type f -name '*.deb' | head -n 1)"
+          deb="$(find compat -maxdepth 1 -type f -name '*.deb' | head -n 1)"
           bash scripts/portable/assemble-linux.sh \
             --deb "$deb" \
             --out dist \
