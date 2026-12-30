@@ -79,6 +79,27 @@ cat > "$stage/OFFLINE-BUILD.json" <<EOF
 }
 EOF
 
+# electron-rs 会把 electron 品牌化重命名（真名记录在 electron-rs.json 的 binary 字段，
+# 应用运行时也按标记解析）。这里统一归一回 electron 并同步改写标记，与 start.sh、
+# launch.mjs 的查找路径保持一致。
+for triple_dir in "$stage/lib/$pkgname/runtime"/*/; do
+  [ -d "$triple_dir" ] || continue
+  marker="$triple_dir/electron-rs.json"
+  if [ -f "$marker" ]; then
+    branded="$(node -e 'const m = require(process.argv[1]); if (!m.binary) process.exit(3); process.stdout.write(m.binary)' "$marker" 2>/dev/null)" \
+      || { echo "::error::electron-rs.json has no readable binary field: $marker" >&2; exit 1; }
+    if [ "$branded" != "electron" ] && [ -e "$triple_dir/$branded" ]; then
+      mv "$triple_dir/$branded" "$triple_dir/electron"
+      node -e 'const fs = require("node:fs"); const p = process.argv[1]; const m = JSON.parse(fs.readFileSync(p, "utf8")); m.binary = "electron"; fs.writeFileSync(p, JSON.stringify(m, null, 2) + "\n")' "$marker"
+      echo "electron binary normalized: $branded -> electron (in $(basename "$triple_dir"))"
+    elif [ ! -e "$triple_dir/electron" ]; then
+      echo "::error::marker binary is missing: $triple_dir/$branded" >&2; exit 1
+    fi
+  elif [ ! -e "$triple_dir/electron" ]; then
+    echo "::error::no electron binary or electron-rs.json in $triple_dir" >&2; exit 1
+  fi
+done
+
 # 布局断言：离线包首次启动全靠这些入口就地可用，缺一个就会被当成"依赖缺失"转去联网。
 res="$stage/lib/$pkgname/resources"
 for entry in "$res/manifest.jsonc" "$res/npm/bin/npm-cli.js" "$res/pnpm/bin/pnpm.cjs" "$res/dsh/core.asar"; do

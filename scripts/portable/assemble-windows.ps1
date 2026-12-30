@@ -122,13 +122,15 @@ Write-Host "electron runtime: $($electron[0].FullName.Substring($stage.Length + 
 $env:DSH_PORTABLE_ROOT = $stage
 $env:DSH_HOME = Join-Path $OutDir 'selfcheck-home'
 $env:ELECTRON_RUN_AS_NODE = '1'
-$selfcheck = & $electron[0].FullName (Join-Path $stage 'launch.mjs') --dry-run
-if ($LASTEXITCODE -ne 0) { throw "launcher self-check exited $LASTEXITCODE" }
-if (-not ($selfcheck -match 'DSH_PROVIDER_')) { throw "launcher self-check did not report provider env vars: $selfcheck" }
+# electron.exe 是 GUI 子系统程序：& 直接调用不等待、$LASTEXITCODE 未设置就返回。
+# 输出必须接进管道（Out-String）才会同步等待进程退出并拿到退出码。
+$selfcheck = (& $electron[0].FullName (Join-Path $stage 'launch.mjs') --dry-run 2>&1 | Out-String)
+if ($LASTEXITCODE -ne 0) { throw "launcher self-check exited $LASTEXITCODE`n$($selfcheck)" }
+if ($selfcheck -notmatch 'DSH_PROVIDER_') { throw "launcher self-check did not report provider env vars:`n$($selfcheck)" }
 Remove-Item Env:ELECTRON_RUN_AS_NODE
-$batCheck = & cmd.exe /c "`"$stage\start.bat`" --dry-run"
-if ($LASTEXITCODE -ne 0) { throw "start.bat dry-run exited $LASTEXITCODE" }
-if (-not ($batCheck -match '- insert:')) { throw "start.bat dry-run did not render provider entries: $batCheck" }
+$batCheck = (& cmd.exe /c "`"$stage\start.bat`" --dry-run" 2>&1 | Out-String)
+if ($LASTEXITCODE -ne 0) { throw "start.bat dry-run exited $LASTEXITCODE`n$($batCheck)" }
+if ($batCheck -notmatch '- insert:') { throw "start.bat dry-run did not render provider entries:`n$($batCheck)" }
 Write-Host 'launcher self-check ok'
 
 # 6. zip。用系统自带 bsdtar：非 ASCII 文件名带 UTF-8 标记，Explorer 解压不会乱码。

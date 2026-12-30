@@ -125,6 +125,8 @@ jobs:
         with:
           workspaces: apps/desktop/src-tauri -> target
           key: release-offline-linux-arm64
+          # 迭代期失败也存缓存，重跑免去 10+ 分钟重编译。
+          cache-on-failure: true
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
